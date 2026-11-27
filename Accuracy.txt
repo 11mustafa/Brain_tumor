@@ -1,3 +1,6 @@
-CNN (MobileNetV2 Transfer Learning Architecture)
+Brain Tumor CNN Architecture (Uploaded Dataset)
 
-Accuracy score:  0.9736
+Accuracy score:  0.9257
+Precision:       0.8934
+Recall:          0.9670
+F1-Score:        0.9288

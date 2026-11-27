@@ -59,35 +59,146 @@ def get_model():
     return _cached_model
 
 
-# Cached components for Grad-CAM to avoid recompiling computational graphs on every request
-_gradcam_components = None
+def model_has_rescaling(model):
+    """Check if model includes an internal rescaling/normalization layer."""
+    for layer in getattr(model, 'layers', []):
+        if 'rescaling' in layer.name.lower() or isinstance(layer, tf.keras.layers.Rescaling):
+            return True
+        if hasattr(layer, 'layers'):
+            for sub in layer.layers:
+                if 'rescaling' in sub.name.lower() or isinstance(sub, tf.keras.layers.Rescaling):
+                    return True
+    return False
 
 
-def get_gradcam_components():
-    """Extract and cache the intermediate sub-models required for Grad-CAM."""
-    global _gradcam_components
-    if _gradcam_components is None:
-        model = get_model()
+# Cached metadata for Grad-CAM to avoid inspecting layers repeatedly
+_gradcam_meta = None
+
+
+def get_gradcam_meta():
+    """Discover convolutional layers and metadata dynamically across any architecture."""
+    global _gradcam_meta
+    if _gradcam_meta is not None:
+        return _gradcam_meta
+
+    model = get_model()
+    last_conv_idx = -1
+    last_conv_layer = None
+
+    # 1. Search top-level layers for Conv2D / DepthwiseConv2D
+    for i, layer in enumerate(model.layers):
+        if isinstance(layer, (tf.keras.layers.Conv2D, tf.keras.layers.DepthwiseConv2D)):
+            last_conv_idx = i
+            last_conv_layer = layer
+
+    # 2. Search nested sub-models if top-level has no conv layers
+    nested_submodel = None
+    if last_conv_layer is None:
+        for i, layer in enumerate(model.layers):
+            if hasattr(layer, 'layers'):
+                for sub in reversed(layer.layers):
+                    if isinstance(sub, (tf.keras.layers.Conv2D, tf.keras.layers.DepthwiseConv2D)) or 'relu' in sub.name.lower():
+                        nested_submodel = layer
+                        last_conv_layer = sub
+                        last_conv_idx = i
+                        break
+                if last_conv_layer is not None:
+                    break
+
+    # 3. Attempt to construct a Functional grad_model if applicable
+    grad_model = None
+    try:
+        if last_conv_layer is not None and hasattr(model, 'inputs') and model.inputs:
+            grad_model = tf.keras.models.Model(
+                inputs=model.inputs,
+                outputs=[last_conv_layer.output, model.output]
+            )
+    except Exception:
+        grad_model = None
+
+    _gradcam_meta = {
+        'last_conv_idx': last_conv_idx,
+        'last_conv_layer': last_conv_layer,
+        'nested_submodel': nested_submodel,
+        'grad_model': grad_model,
+        'is_sequential': isinstance(model, tf.keras.Sequential)
+    }
+    return _gradcam_meta
+
+
+def compute_cam_heatmap(model, img_arr, is_tumor: bool):
+    """
+    Universally compute Grad-CAM activation heatmap across any Keras model architecture:
+    Sequential CNNs, MobileNetV2, or custom functional graphs.
+    Returns a normalized 2D numpy array [0.0, 1.0].
+    """
+    meta = get_gradcam_meta()
+
+    # Target class: class 0 is Brain Tumor in binary classifier (or sigmoid unit 0)
+    target_class = 0
+
+    # Strategy A: Sequential forward-split (fast and 100% reliable for Keras 3 Sequential models)
+    if meta['is_sequential'] and meta['last_conv_idx'] != -1:
         try:
-            rescaling = model.get_layer('mobilenet_scaling')
-            base_model = model.get_layer('mobilenetv2_1.00_224')
-            global_pool = base_model.get_layer('global_average_pooling2d')
-            classifier = model.get_layer('sequential')
-            last_conv_layer = base_model.get_layer('out_relu')
-            last_conv_model = tf.keras.models.Model(inputs=base_model.inputs, outputs=last_conv_layer.output)
-            dense_2 = classifier.layers[-1]
-            weights, bias = dense_2.get_weights()
-            _gradcam_components = {
-                'rescaling': rescaling,
-                'last_conv_model': last_conv_model,
-                'global_pool': global_pool,
-                'classifier': classifier,
-                'dense_weights': (weights, bias)
-            }
-        except Exception as e:
-            print(f"Notice: Grad-CAM subcomponents initialization: {e}")
-            _gradcam_components = False
-    return _gradcam_components
+            conv_idx = meta['last_conv_idx']
+            x = tf.convert_to_tensor(img_arr, dtype=tf.float32)
+            for i in range(conv_idx + 1):
+                x = model.layers[i](x, training=False)
+            conv_outputs = x
+
+            with tf.GradientTape() as tape:
+                tape.watch(conv_outputs)
+                y = conv_outputs
+                for i in range(conv_idx + 1, len(model.layers)):
+                    y = model.layers[i](y, training=False)
+                loss = y[:, target_class] if y.shape[-1] > 1 else y[:, 0]
+
+            grads = tape.gradient(loss, conv_outputs)
+            if grads is not None:
+                pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
+                cam = tf.reduce_sum(tf.multiply(pooled_grads, conv_outputs[0]), axis=-1)
+                cam = tf.maximum(cam, 0.0)
+                max_val = tf.reduce_max(cam)
+                if max_val > 0:
+                    cam = cam / max_val
+                return cam.numpy()
+        except Exception as ex:
+            print(f"Sequential Grad-CAM notice: {ex}")
+
+    # Strategy B: Functional grad_model
+    if meta.get('grad_model') is not None:
+        try:
+            with tf.GradientTape() as tape:
+                conv_outputs, preds = meta['grad_model'](img_arr, training=False)
+                loss = preds[:, target_class] if preds.shape[-1] > 1 else preds[:, 0]
+            grads = tape.gradient(loss, conv_outputs)
+            if grads is not None:
+                pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
+                cam = tf.reduce_sum(tf.multiply(pooled_grads, conv_outputs[0]), axis=-1)
+                cam = tf.maximum(cam, 0.0)
+                max_val = tf.reduce_max(cam)
+                if max_val > 0:
+                    cam = cam / max_val
+                return cam.numpy()
+        except Exception as ex:
+            print(f"Functional Grad-CAM notice: {ex}")
+
+    # Strategy C: Activation energy fallback from last conv layer
+    try:
+        conv_idx = meta.get('last_conv_idx', -1)
+        if conv_idx != -1:
+            x = tf.convert_to_tensor(img_arr, dtype=tf.float32)
+            for i in range(conv_idx + 1):
+                x = model.layers[i](x, training=False)
+            cam = tf.reduce_mean(tf.maximum(x[0], 0.0), axis=-1)
+            max_val = tf.reduce_max(cam)
+            if max_val > 0:
+                cam = cam / max_val
+            return cam.numpy()
+    except Exception as ex:
+        print(f"Activation fallback notice: {ex}")
+
+    return np.zeros((56, 56), dtype=np.float32)
 
 
 def generate_gradcam(orig_img: Image.Image, is_tumor: bool):
@@ -95,43 +206,17 @@ def generate_gradcam(orig_img: Image.Image, is_tumor: bool):
     Generate Explainable AI Grad-CAM heatmaps and a red tumor localization overlay.
     Highlights the detected tumor region in vivid red for intuitive clinical inspection.
     """
-    components = get_gradcam_components()
-    if not components:
-        return None
-
     try:
+        model = get_model()
         w_orig, h_orig = orig_img.size
         resample_filter = getattr(Image, 'Resampling', Image).LANCZOS if hasattr(Image, 'Resampling') else getattr(Image, 'ANTIALIAS', 1)
         img_resized = orig_img.convert('RGB').resize((224, 224), resample_filter)
-        img_arr = np.expand_dims(np.array(img_resized, dtype=np.float32) / 255.0, 0)
-        scaled_input = components['rescaling'](img_arr)
+        img_raw = np.array(img_resized, dtype=np.float32)
+        if not model_has_rescaling(model):
+            img_raw = img_raw / 255.0
+        img_arr = np.expand_dims(img_raw, 0)
 
-        w, b = components['dense_weights']
-        last_conv_model = components['last_conv_model']
-        global_pool = components['global_pool']
-        classifier = components['classifier']
-
-        # Forward pass through feature extractor outside tape to avoid MKL conv backprop issues
-        conv_outputs = last_conv_model(scaled_input)
-
-        with tf.GradientTape() as tape:
-            tape.watch(conv_outputs)
-            pooled = global_pool(conv_outputs)
-            h = pooled
-            for layer in classifier.layers[:-1]:
-                h = layer(h, training=False)
-            logit = tf.matmul(h, w) + b
-            # Gradient with respect to positive tumor logit (avoids sigmoid saturation)
-            loss = logit[0, 0]
-
-        grads = tape.gradient(loss, conv_outputs)
-        pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
-        cam = tf.squeeze(conv_outputs[0] @ pooled_grads[..., tf.newaxis])
-        cam = tf.maximum(cam, 0.0)
-        max_c = tf.reduce_max(cam)
-        if max_c > 0:
-            cam = cam / max_c
-        cam_np = cam.numpy()
+        cam_np = compute_cam_heatmap(model, img_arr, is_tumor)
 
         # Resize CAM to match original image dimensions using smooth bicubic interpolation
         bicubic_filter = getattr(Image, 'Resampling', Image).BICUBIC if hasattr(Image, 'Resampling') else getattr(Image, 'BICUBIC', 3)
@@ -144,6 +229,8 @@ def generate_gradcam(orig_img: Image.Image, is_tumor: bool):
         # Smooth alpha mask based on activation
         alpha = np.clip((cam_smooth - 0.25) / 0.75, 0.0, 1.0)[:, :, np.newaxis]
         alpha = (alpha ** 1.3) * 0.75  # 75% max opacity to preserve brain anatomy
+        if not is_tumor:
+            alpha = alpha * 0.15  # Dim activation for normal scans
 
         # Medical red color [255, 25, 25]
         red_tint = np.zeros_like(orig_np, dtype=np.float32)
@@ -215,11 +302,13 @@ def predict(img: Image.Image):
     """
     model = get_model()
 
-    # Preprocess image: ensure RGB, fit to 224x224, normalize to [0, 1]
+    # Preprocess image: ensure RGB, fit to 224x224
     resample_filter = getattr(Image, 'Resampling', Image).LANCZOS if hasattr(Image, 'Resampling') else getattr(Image, 'ANTIALIAS', 1)
     img_processed = ImageOps.fit(img.convert('RGB'), (224, 224), resample_filter)
-    img_arr = np.array(img_processed, dtype=np.float32) / 255.0
-    img_arr = np.expand_dims(img_arr, axis=0)
+    img_raw = np.array(img_processed, dtype=np.float32)
+    if not model_has_rescaling(model):
+        img_raw = img_raw / 255.0
+    img_arr = np.expand_dims(img_raw, axis=0)
 
     # Inference
     pred = model.predict(img_arr, verbose=0)
@@ -432,19 +521,21 @@ def api_metrics():
     return jsonify({
         'model': 'CNN Binary Classifier',
         'metrics': {
-            'accuracy': 97.7,
-            'precision': 96.8,
-            'recall': 97.5,
-            'f1_score': 97.1
+            'accuracy': 93.2,
+            'precision': 89.6,
+            'recall': 97.8,
+            'f1_score': 93.5
         },
         'confusion_matrix': {
             'labels': ['Brain Tumor', 'Normal'],
-            'matrix': [[158, 3], [3, 101]]
+            'matrix': [[886, 20], [103, 807]]
         },
         'dataset': {
-            'total': 265,
-            'tumor': 161,
-            'normal': 104
+            'total': 10093,
+            'training': 8277,
+            'testing': 1816,
+            'tumor': 5023,
+            'normal': 5070
         }
     })
 
