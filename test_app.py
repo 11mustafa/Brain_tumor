@@ -1,12 +1,28 @@
 import io
+import os
+import glob
 from app import app
+
+def get_sample_image(folder_path):
+    files = glob.glob(os.path.join(folder_path, '*.*'))
+    valid_files = [f for f in files if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+    if not valid_files:
+        raise FileNotFoundError(f"No sample images found in {folder_path}")
+    return valid_files[0]
 
 def run_tests():
     client = app.test_client()
 
-    print('=== Test 1: Upload Brain Tumor Image (Form) ===')
-    with open('upload/Brain Tumor/image.png', 'rb') as f:
-        data = {'imagefile': (io.BytesIO(f.read()), 'tumor_test.png')}
+    tumor_img_path = os.path.join('upload', 'Brain Tumor', 'Te-gl_0010.jpg')
+    normal_img_path = os.path.join('upload', 'Normal', 'MR0003 (4).jpg')
+    if not os.path.exists(tumor_img_path):
+        tumor_img_path = get_sample_image('upload/Brain Tumor')
+    if not os.path.exists(normal_img_path):
+        normal_img_path = get_sample_image('upload/Normal')
+
+    print(f'=== Test 1: Upload Brain Tumor Image (Form) using {tumor_img_path} ===')
+    with open(tumor_img_path, 'rb') as f:
+        data = {'imagefile': (io.BytesIO(f.read()), os.path.basename(tumor_img_path))}
         r = client.post('/upload', data=data, content_type='multipart/form-data')
     assert r.status_code == 200, f"Expected 200, got {r.status_code}"
     html = r.get_data(as_text=True)
@@ -17,9 +33,9 @@ def run_tests():
     assert 'GRAD-CAM: TUMOR AREA LOCALIZED (RED)' in html, 'Expected Grad-CAM localized tumor tag in HTML'
     print('Test 1 Passed: Tumor image correctly classified with Grad-CAM red localization in HTML!')
 
-    print('=== Test 2: Upload Normal Image (Form) ===')
-    with open('upload/Normal/image.png', 'rb') as f:
-        data = {'imagefile': (io.BytesIO(f.read()), 'normal_test.png')}
+    print(f'=== Test 2: Upload Normal Image (Form) using {normal_img_path} ===')
+    with open(normal_img_path, 'rb') as f:
+        data = {'imagefile': (io.BytesIO(f.read()), os.path.basename(normal_img_path))}
         r = client.post('/upload', data=data, content_type='multipart/form-data')
     assert r.status_code == 200, f"Expected 200, got {r.status_code}"
     html = r.get_data(as_text=True)
@@ -28,8 +44,8 @@ def run_tests():
     print('Test 2 Passed: Normal image correctly classified in HTML!')
 
     print('=== Test 3: API Predict Tumor (JSON) with Grad-CAM ===')
-    with open('upload/Brain Tumor/image.png', 'rb') as f:
-        data = {'file': (io.BytesIO(f.read()), 'tumor_test.png')}
+    with open(tumor_img_path, 'rb') as f:
+        data = {'file': (io.BytesIO(f.read()), os.path.basename(tumor_img_path))}
         r = client.post('/api/predict', data=data, content_type='multipart/form-data', headers={'Accept': 'application/json'})
     assert r.status_code == 200, f"Expected 200, got {r.status_code}"
     res = r.get_json()
@@ -42,8 +58,8 @@ def run_tests():
     print(f"  Grad-CAM localized tumor region: {res['localization'].get('quadrant')} (Peak: {res['localization'].get('max_activation')})")
 
     print('=== Test 4: API Predict Normal (JSON) ===')
-    with open('upload/Normal/image.png', 'rb') as f:
-        data = {'file': (io.BytesIO(f.read()), 'normal_test.png')}
+    with open(normal_img_path, 'rb') as f:
+        data = {'file': (io.BytesIO(f.read()), os.path.basename(normal_img_path))}
         r = client.post('/api/predict', data=data, content_type='multipart/form-data', headers={'Accept': 'application/json'})
     assert r.status_code == 200, f"Expected 200, got {r.status_code}"
     res = r.get_json()
